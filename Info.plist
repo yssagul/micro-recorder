@@ -15,11 +15,13 @@
     <key>CFBundleVersion</key>
     <string>1</string>
     <key>LSMinimumSystemVersion</key>
-    <string>11.0</string>
+    <string>14.2</string>
     <key>LSUIElement</key>
     <true/>
     <key>NSMicrophoneUsageDescription</key>
     <string>micro-recorder needs microphone access to record audio.</string>
+    <key>NSAudioCaptureUsageDescription</key>
+    <string>micro-recorder needs system audio access to record what this Mac plays through an output device.</string>
     <key>NSHighResolutionCapable</key>
     <true/>
 </dict>

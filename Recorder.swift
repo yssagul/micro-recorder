@@ -58,6 +58,13 @@ enum Quality: String, CaseIterable {
     }
 }
 
+// Where audio comes from: a microphone/line input, or whatever the Mac is
+// playing through one of its output devices (a Core Audio process tap).
+enum CaptureMode: String {
+    case input
+    case systemOutput
+}
+
 final class Settings {
     static let shared = Settings()
     private let defaults = UserDefaults.standard
@@ -67,6 +74,8 @@ final class Settings {
         static let format = "audioFormat"
         static let quality = "audioQuality"
         static let deviceUID = "inputDeviceUID"
+        static let captureMode = "captureMode"
+        static let outputDeviceUID = "outputDeviceUID"
         static let normalize = "normalizeEnabled"
         static let autoTrim = "autoTrimEnabled"
     }
@@ -95,6 +104,17 @@ final class Settings {
     var deviceUID: String? {
         get { defaults.string(forKey: Key.deviceUID) }
         set { defaults.set(newValue, forKey: Key.deviceUID) }
+    }
+
+    var captureMode: CaptureMode {
+        get { CaptureMode(rawValue: defaults.string(forKey: Key.captureMode) ?? "") ?? .input }
+        set { defaults.set(newValue.rawValue, forKey: Key.captureMode) }
+    }
+
+    // nil means "whatever the default output device is when recording starts".
+    var outputDeviceUID: String? {
+        get { defaults.string(forKey: Key.outputDeviceUID) }
+        set { defaults.set(newValue, forKey: Key.outputDeviceUID) }
     }
 
     var normalizeEnabled: Bool {
@@ -329,14 +349,14 @@ final class AudioRecorder: NSObject, AVCaptureFileOutputRecordingDelegate {
         return true
     }
 
-    private func outputSettings() -> [String: Any] {
+    static func outputSettings(channels: Int) -> [String: Any] {
         let settings = Settings.shared
         switch settings.format {
         case .wav:
             return [
                 AVFormatIDKey: kAudioFormatLinearPCM,
                 AVSampleRateKey: settings.quality.sampleRate,
-                AVNumberOfChannelsKey: sourceChannelCount,
+                AVNumberOfChannelsKey: channels,
                 AVLinearPCMBitDepthKey: 24,
                 AVLinearPCMIsFloatKey: false,
                 AVLinearPCMIsBigEndianKey: false
@@ -345,17 +365,28 @@ final class AudioRecorder: NSObject, AVCaptureFileOutputRecordingDelegate {
             return [
                 AVFormatIDKey: kAudioFormatAppleLossless,
                 AVSampleRateKey: settings.quality.sampleRate,
-                AVNumberOfChannelsKey: sourceChannelCount,
+                AVNumberOfChannelsKey: channels,
                 AVEncoderBitDepthHintKey: 24
             ]
         case .aac:
             return [
                 AVFormatIDKey: kAudioFormatMPEG4AAC,
                 AVSampleRateKey: settings.quality.sampleRate,
-                AVNumberOfChannelsKey: sourceChannelCount,
+                AVNumberOfChannelsKey: channels,
                 AVEncoderBitRateKey: settings.quality.aacBitrate
             ]
         }
+    }
+
+    // Creates the recordings folder if needed and returns a fresh timestamped file URL.
+    static func newRecordingURL() -> URL {
+        let dir = Settings.shared.directory
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+
+        let formatter = DateFormatter()
+        formatter.dateFormat = "yyyy-MM-dd 'at' HH.mm.ss"
+        let name = "Recording \(formatter.string(from: Date())).\(Settings.shared.format.fileExtension)"
+        return dir.appendingPathComponent(name)
     }
 
     @discardableResult
@@ -367,15 +398,9 @@ final class AudioRecorder: NSObject, AVCaptureFileOutputRecordingDelegate {
             session.startRunning()
         }
 
-        let dir = Settings.shared.directory
-        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let url = Self.newRecordingURL()
 
-        let formatter = DateFormatter()
-        formatter.dateFormat = "yyyy-MM-dd 'at' HH.mm.ss"
-        let name = "Recording \(formatter.string(from: Date())).\(Settings.shared.format.fileExtension)"
-        let url = dir.appendingPathComponent(name)
-
-        let settings = outputSettings()
+        let settings = Self.outputSettings(channels: sourceChannelCount)
         lastOutputSettings = settings
         output.audioSettings = settings
         output.startRecording(to: url, outputFileType: Settings.shared.format.containerType, recordingDelegate: self)
@@ -408,11 +433,317 @@ final class AudioRecorder: NSObject, AVCaptureFileOutputRecordingDelegate {
     }
 }
 
+// MARK: - Output devices (Core Audio)
+
+struct OutputDevice {
+    let uid: String
+    let name: String
+    let sampleRate: Double
+}
+
+enum OutputDevices {
+    private static func address(_ selector: AudioObjectPropertySelector,
+                                scope: AudioObjectPropertyScope = kAudioObjectPropertyScopeGlobal) -> AudioObjectPropertyAddress {
+        AudioObjectPropertyAddress(mSelector: selector, mScope: scope, mElement: kAudioObjectPropertyElementMain)
+    }
+
+    private static func string(_ object: AudioObjectID, _ selector: AudioObjectPropertySelector) -> String? {
+        var addr = address(selector)
+        var value: Unmanaged<CFString>?
+        var size = UInt32(MemoryLayout<Unmanaged<CFString>?>.size)
+        guard AudioObjectGetPropertyData(object, &addr, 0, nil, &size, &value) == noErr else { return nil }
+        return value?.takeRetainedValue() as String?
+    }
+
+    private static func outputChannelCount(_ object: AudioObjectID) -> Int {
+        var addr = address(kAudioDevicePropertyStreamConfiguration, scope: kAudioObjectPropertyScopeOutput)
+        var size: UInt32 = 0
+        guard AudioObjectGetPropertyDataSize(object, &addr, 0, nil, &size) == noErr, size > 0 else { return 0 }
+        let raw = UnsafeMutableRawPointer.allocate(byteCount: Int(size), alignment: MemoryLayout<AudioBufferList>.alignment)
+        defer { raw.deallocate() }
+        guard AudioObjectGetPropertyData(object, &addr, 0, nil, &size, raw) == noErr else { return 0 }
+        let list = UnsafeMutableAudioBufferListPointer(raw.assumingMemoryBound(to: AudioBufferList.self))
+        return list.reduce(0) { $0 + Int($1.mNumberChannels) }
+    }
+
+    private static func sampleRate(_ object: AudioObjectID) -> Double {
+        var addr = address(kAudioDevicePropertyNominalSampleRate)
+        var rate = Float64(0)
+        var size = UInt32(MemoryLayout<Float64>.size)
+        guard AudioObjectGetPropertyData(object, &addr, 0, nil, &size, &rate) == noErr else { return 0 }
+        return rate
+    }
+
+    static func all() -> [OutputDevice] {
+        var addr = address(kAudioHardwarePropertyDevices)
+        var size: UInt32 = 0
+        guard AudioObjectGetPropertyDataSize(AudioObjectID(kAudioObjectSystemObject), &addr, 0, nil, &size) == noErr else { return [] }
+        var ids = [AudioObjectID](repeating: 0, count: Int(size) / MemoryLayout<AudioObjectID>.size)
+        guard AudioObjectGetPropertyData(AudioObjectID(kAudioObjectSystemObject), &addr, 0, nil, &size, &ids) == noErr else { return [] }
+
+        return ids.compactMap { id in
+            guard outputChannelCount(id) > 0,
+                  let uid = string(id, kAudioDevicePropertyDeviceUID),
+                  let name = string(id, kAudioObjectPropertyName) else { return nil }
+            return OutputDevice(uid: uid, name: name, sampleRate: sampleRate(id))
+        }
+    }
+
+    static func defaultUID() -> String? {
+        var addr = address(kAudioHardwarePropertyDefaultOutputDevice)
+        var id = AudioObjectID(kAudioObjectUnknown)
+        var size = UInt32(MemoryLayout<AudioObjectID>.size)
+        guard AudioObjectGetPropertyData(AudioObjectID(kAudioObjectSystemObject), &addr, 0, nil, &size, &id) == noErr,
+              id != kAudioObjectUnknown else { return nil }
+        return string(id, kAudioDevicePropertyDeviceUID)
+    }
+
+    // The device the recorder will actually tap: the chosen one, or the current default.
+    static func resolved(uid: String?) -> OutputDevice? {
+        let devices = all()
+        if let uid = uid, let match = devices.first(where: { $0.uid == uid }) { return match }
+        guard let defaultUID = defaultUID() else { return nil }
+        return devices.first(where: { $0.uid == defaultUID })
+    }
+}
+
+// MARK: - System audio recorder (Core Audio process tap)
+
+// Records everything the Mac plays through one output device, e.g. a Swift
+// synth / MIDI engine rendering to the speakers. The tap sits on the device's
+// stream, so it captures the audio digitally and does not need a loopback
+// driver. It does not mute the device: you keep hearing what you record.
+// Requires macOS 14.2+ and the "System Audio Recording" permission.
+final class SystemAudioRecorder {
+    private(set) var isRecording = false
+    var onStop: ((URL?, String?, Bool) -> Void)?
+
+    private var tapID = AudioObjectID(kAudioObjectUnknown)
+    private var aggregateID = AudioObjectID(kAudioObjectUnknown)
+    private var ioProcID: AudioDeviceIOProcID?
+
+    // Everything below is touched only on writeQueue once recording starts.
+    private let writeQueue = DispatchQueue(label: "micro-recorder.system-audio-writer")
+    private var file: AVAudioFile?
+    private var converter: AVAudioConverter?
+    private var inputFormat: AVAudioFormat?
+    private var fileURL: URL?
+    private var fileSettings: [String: Any] = [:]
+    private var writeError: String?
+
+    // Returns nil on success, or a message describing why recording could not start.
+    func start(outputUID: String?) -> String? {
+        guard !isRecording else { return nil }
+        guard let device = OutputDevices.resolved(uid: outputUID) else {
+            return "The selected output device isn't available."
+        }
+
+        let tap = CATapDescription(excludingProcesses: [], deviceUID: device.uid, stream: 0)
+        tap.name = "micro-recorder"
+        tap.isPrivate = true
+        tap.isMixdown = true      // always stereo, even for multichannel interfaces
+        tap.isMono = false
+        tap.muteBehavior = .unmuted
+
+        var status = AudioHardwareCreateProcessTap(tap, &tapID)
+        guard status == noErr else {
+            teardown()
+            return "Couldn't create the audio tap (error \(status)). System audio capture needs macOS 14.2 or later."
+        }
+
+        var formatAddr = AudioObjectPropertyAddress(mSelector: kAudioTapPropertyFormat,
+                                                    mScope: kAudioObjectPropertyScopeGlobal,
+                                                    mElement: kAudioObjectPropertyElementMain)
+        var asbd = AudioStreamBasicDescription()
+        var asbdSize = UInt32(MemoryLayout<AudioStreamBasicDescription>.size)
+        status = AudioObjectGetPropertyData(tapID, &formatAddr, 0, nil, &asbdSize, &asbd)
+        guard status == noErr, let tapFormat = AVAudioFormat(streamDescription: &asbd) else {
+            teardown()
+            return "Couldn't read the tap's audio format (error \(status))."
+        }
+
+        let description: [String: Any] = [
+            kAudioAggregateDeviceNameKey: "micro-recorder tap",
+            kAudioAggregateDeviceUIDKey: UUID().uuidString,
+            kAudioAggregateDeviceMainSubDeviceKey: device.uid,
+            kAudioAggregateDeviceIsPrivateKey: true,
+            kAudioAggregateDeviceIsStackedKey: false,
+            kAudioAggregateDeviceTapAutoStartKey: true,
+            kAudioAggregateDeviceSubDeviceListKey: [[kAudioSubDeviceUIDKey: device.uid]],
+            kAudioAggregateDeviceTapListKey: [[
+                kAudioSubTapUIDKey: tap.uuid.uuidString,
+                kAudioSubTapDriftCompensationKey: true
+            ]]
+        ]
+        status = AudioHardwareCreateAggregateDevice(description as CFDictionary, &aggregateID)
+        guard status == noErr else {
+            teardown()
+            return "Couldn't create the capture device (error \(status))."
+        }
+
+        let url = AudioRecorder.newRecordingURL()
+        let settings = AudioRecorder.outputSettings(channels: Int(tapFormat.channelCount))
+        guard let file = try? AVAudioFile(forWriting: url, settings: settings),
+              let converter = AVAudioConverter(from: tapFormat, to: file.processingFormat) else {
+            teardown()
+            return "Couldn't create the recording file."
+        }
+        writeQueue.sync {
+            self.file = file
+            self.converter = converter
+            self.inputFormat = tapFormat
+            self.fileURL = url
+            self.fileSettings = settings
+            self.writeError = nil
+        }
+
+        status = AudioDeviceCreateIOProcIDWithBlock(&ioProcID, aggregateID, nil) { [weak self] _, inputData, _, _, _ in
+            self?.handle(inputData)
+        }
+        guard status == noErr, ioProcID != nil else {
+            teardown()
+            discardFile()
+            return "Couldn't start reading system audio (error \(status))."
+        }
+        status = AudioDeviceStart(aggregateID, ioProcID)
+        guard status == noErr else {
+            teardown()
+            discardFile()
+            return "Couldn't start capturing system audio (error \(status))."
+        }
+
+        isRecording = true
+        return nil
+    }
+
+    func stop() {
+        guard isRecording else { return }
+        isRecording = false
+        teardown()   // stops the IO proc first, so no more buffers arrive after this
+
+        writeQueue.async { [self] in
+            drainConverter()
+            file = nil   // closes the file
+            let url = fileURL
+            let error = writeError
+            let settings = fileSettings
+            converter = nil
+            inputFormat = nil
+            fileURL = nil
+
+            guard let url = url else { onStop?(nil, error ?? "No recording file.", false); return }
+            if let error = error { onStop?(nil, error, false); return }
+
+            let outcome = AudioPostProcessor.process(
+                url: url,
+                formatSettings: settings,
+                normalize: Settings.shared.normalizeEnabled,
+                autoTrim: Settings.shared.autoTrimEnabled
+            )
+            onStop?(url, nil, outcome.clipped)
+        }
+    }
+
+    // Runs on Core Audio's real-time thread: copy the samples out and hand them
+    // to the write queue. No file or converter work happens here.
+    private func handle(_ inputData: UnsafePointer<AudioBufferList>) {
+        guard let format = inputFormat else { return }
+        let source = UnsafeMutableAudioBufferListPointer(UnsafeMutablePointer(mutating: inputData))
+        let bytesPerFrame = Int(format.streamDescription.pointee.mBytesPerFrame)
+        guard bytesPerFrame > 0, let first = source.first else { return }
+        let frames = AVAudioFrameCount(Int(first.mDataByteSize) / bytesPerFrame)
+        guard frames > 0,
+              let copy = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: frames) else { return }
+        copy.frameLength = frames
+
+        let destination = UnsafeMutableAudioBufferListPointer(copy.mutableAudioBufferList)
+        for i in 0..<min(source.count, destination.count) {
+            guard let src = source[i].mData, let dst = destination[i].mData else { continue }
+            memcpy(dst, src, min(Int(source[i].mDataByteSize), Int(destination[i].mDataByteSize)))
+        }
+
+        writeQueue.async { [self] in write(copy) }
+    }
+
+    private func write(_ buffer: AVAudioPCMBuffer) {
+        guard writeError == nil, let converter = converter, let file = file else { return }
+        convert(buffer, with: converter, into: file, endOfStream: false)
+    }
+
+    private func drainConverter() {
+        guard writeError == nil, let converter = converter, let file = file,
+              let format = inputFormat,
+              let empty = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 1) else { return }
+        convert(empty, with: converter, into: file, endOfStream: true)
+    }
+
+    private func convert(_ input: AVAudioPCMBuffer, with converter: AVAudioConverter,
+                         into file: AVAudioFile, endOfStream: Bool) {
+        let outFormat = file.processingFormat
+        let ratio = outFormat.sampleRate / input.format.sampleRate
+        let capacity = AVAudioFrameCount(Double(input.frameLength) * ratio) + 4096
+        guard let output = AVAudioPCMBuffer(pcmFormat: outFormat, frameCapacity: capacity) else { return }
+
+        var supplied = false
+        var convertError: NSError?
+        let status = converter.convert(to: output, error: &convertError) { _, outStatus in
+            if endOfStream {
+                outStatus.pointee = .endOfStream
+                return nil
+            }
+            if supplied {
+                outStatus.pointee = .noDataNow
+                return nil
+            }
+            supplied = true
+            outStatus.pointee = .haveData
+            return input
+        }
+        if status == .error {
+            writeError = convertError?.localizedDescription ?? "Audio conversion failed."
+            return
+        }
+        guard output.frameLength > 0 else { return }
+        do {
+            try file.write(from: output)
+        } catch {
+            writeError = error.localizedDescription
+        }
+    }
+
+    private func discardFile() {
+        writeQueue.sync {
+            file = nil
+            converter = nil
+            inputFormat = nil
+            if let url = fileURL { try? FileManager.default.removeItem(at: url) }
+            fileURL = nil
+        }
+    }
+
+    private func teardown() {
+        if let proc = ioProcID {
+            AudioDeviceStop(aggregateID, proc)
+            AudioDeviceDestroyIOProcID(aggregateID, proc)
+            ioProcID = nil
+        }
+        if aggregateID != kAudioObjectUnknown {
+            AudioHardwareDestroyAggregateDevice(aggregateID)
+            aggregateID = AudioObjectID(kAudioObjectUnknown)
+        }
+        if tapID != kAudioObjectUnknown {
+            AudioHardwareDestroyProcessTap(tapID)
+            tapID = AudioObjectID(kAudioObjectUnknown)
+        }
+    }
+}
+
 // MARK: - Menu bar controller
 
 final class RecorderController: NSObject {
     private let statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
     private let recorder = AudioRecorder()
+    private let systemRecorder = SystemAudioRecorder()
     private let sleepBlocker = SleepBlocker()
 
     // Default menu bar icon height. The dot is the same size in both states;
@@ -458,11 +789,17 @@ final class RecorderController: NSObject {
         statusItem.button?.action = #selector(handleClick)
         statusItem.button?.sendAction(on: [.leftMouseUp, .rightMouseUp])
 
-        recorder.onStop = { [weak self] url, error, clipped in
+        let stopHandler: (URL?, String?, Bool) -> Void = { [weak self] url, error, clipped in
             DispatchQueue.main.async {
                 self?.recordingDidStop(url: url, error: error, clipped: clipped)
             }
         }
+        recorder.onStop = stopHandler
+        systemRecorder.onStop = stopHandler
+    }
+
+    private var isRecording: Bool {
+        recorder.isRecording || systemRecorder.isRecording
     }
 
     @objc private func handleClick() {
@@ -476,8 +813,18 @@ final class RecorderController: NSObject {
     }
 
     private func toggleRecording() {
-        if recorder.isRecording {
+        if isRecording {
             recorder.stop()
+            systemRecorder.stop()
+        } else if Settings.shared.captureMode == .systemOutput {
+            // System audio capture has its own permission, which macOS asks for
+            // the first time the tap is created. No microphone access is needed.
+            if let problem = systemRecorder.start(outputUID: Settings.shared.outputDeviceUID) {
+                showAlert("Couldn't start recording", problem)
+            } else {
+                sleepBlocker.start()
+                statusItem.button?.image = Self.recordingImage
+            }
         } else {
             requestMicPermissionIfNeeded { [weak self] granted in
                 guard let self = self else { return }
@@ -550,6 +897,7 @@ final class RecorderController: NSObject {
         menu.addItem(deviceHeader)
 
         let devices = AudioRecorder.availableDevices()
+        let inputMode = Settings.shared.captureMode == .input
         let selectedUID = Settings.shared.deviceUID ?? AVCaptureDevice.default(for: .audio)?.uniqueID
         for device in devices {
             let info = AudioRecorder.formatInfo(for: device)
@@ -558,7 +906,32 @@ final class RecorderController: NSObject {
             let item = NSMenuItem(title: "\(device.localizedName) — \(rateText) \(channelText)", action: #selector(selectDevice(_:)), keyEquivalent: "")
             item.target = self
             item.representedObject = device.uniqueID
-            item.state = (device.uniqueID == selectedUID) ? .on : .off
+            item.state = (inputMode && device.uniqueID == selectedUID) ? .on : .off
+            menu.addItem(item)
+        }
+
+        menu.addItem(NSMenuItem.separator())
+
+        let outputHeader = NSMenuItem(title: "System Output (records what this Mac plays)", action: nil, keyEquivalent: "")
+        outputHeader.isEnabled = false
+        menu.addItem(outputHeader)
+
+        let outputMode = Settings.shared.captureMode == .systemOutput
+        let chosenOutputUID = Settings.shared.outputDeviceUID
+
+        let defaultName = OutputDevices.resolved(uid: nil)?.name
+        let defaultItem = NSMenuItem(title: defaultName.map { "Default Output — \($0)" } ?? "Default Output",
+                                     action: #selector(selectOutputDevice(_:)), keyEquivalent: "")
+        defaultItem.target = self
+        defaultItem.state = (outputMode && chosenOutputUID == nil) ? .on : .off
+        menu.addItem(defaultItem)
+
+        for device in OutputDevices.all() {
+            let rateText = device.sampleRate > 0 ? String(format: " — %g kHz", device.sampleRate / 1000) : ""
+            let item = NSMenuItem(title: "\(device.name)\(rateText)", action: #selector(selectOutputDevice(_:)), keyEquivalent: "")
+            item.target = self
+            item.representedObject = device.uid
+            item.state = (outputMode && device.uid == chosenOutputUID) ? .on : .off
             menu.addItem(item)
         }
 
@@ -624,6 +997,10 @@ final class RecorderController: NSObject {
     }
 
     private func currentDeviceNativeSampleRate() -> Double? {
+        if Settings.shared.captureMode == .systemOutput {
+            let rate = OutputDevices.resolved(uid: Settings.shared.outputDeviceUID)?.sampleRate ?? 0
+            return rate > 0 ? rate : nil
+        }
         let uid = Settings.shared.deviceUID
         let device = uid.flatMap { AVCaptureDevice(uniqueID: $0) } ?? AVCaptureDevice.default(for: .audio)
         guard let device = device else { return nil }
@@ -648,7 +1025,14 @@ final class RecorderController: NSObject {
     }
 
     @objc private func selectDevice(_ sender: NSMenuItem) {
+        Settings.shared.captureMode = .input
         Settings.shared.deviceUID = sender.representedObject as? String
+    }
+
+    // representedObject is nil for the "Default Output" entry.
+    @objc private func selectOutputDevice(_ sender: NSMenuItem) {
+        Settings.shared.captureMode = .systemOutput
+        Settings.shared.outputDeviceUID = sender.representedObject as? String
     }
 
     @objc private func selectFormat(_ sender: NSMenuItem) {

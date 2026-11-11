@@ -1,6 +1,6 @@
 # micro-recorder
 
-micro-recorder is a small menu bar app for macOS. The app records audio in high quality. Click the icon to start a recording. Click the icon again to stop the recording and save the file.
+micro-recorder is a small menu bar app for macOS. The app records audio in high quality, from an input device or from the audio that the Mac plays through an output device. Click the icon to start a recording. Click the icon again to stop the recording and save the file.
 
 ## Features
 
@@ -9,8 +9,9 @@ micro-recorder is a small menu bar app for macOS. The app records audio in high 
 - The dot is a white dot on a red square when the app records.
 - Click the icon to start a recording. Click the icon again to stop the recording. The app saves the file automatically.
 - The app records in mono or in stereo. The app selects the mode from the input device. The app does not force a downmix to mono.
-- Option-click or right-click the icon to open the menu. The menu has these items: Input Source, Format, Quality, Processing, and Recordings Folder.
+- Option-click or right-click the icon to open the menu. The menu has these items: Input Source, System Output, Format, Quality, Processing, and Recordings Folder.
 - The Input Source list shows the sample rate and the channel count for each device.
+- The System Output list records what the Mac plays. Choose an output device, or choose Default Output to follow the current default. The app records the audio digitally, so it does not need a loopback driver. Use this to record a synth, a MIDI engine, or any other app. The app does not mute the device, so you still hear the audio.
 - The Quality menu marks the tier that matches the device's own sample rate with the word "native".
 - The Processing menu has two settings. Both settings are off by default:
   - **Normalize After Recording** — adjusts the peak level of the file to -1 dBFS
@@ -24,7 +25,7 @@ micro-recorder is a small menu bar app for macOS. The app records audio in high 
 
 ## Requirements
 
-macOS with the Swift toolchain. Install the toolchain with Xcode, or with the Xcode Command Line Tools:
+macOS 14.2 or later (System Output capture uses a Core Audio process tap) with the Swift toolchain. Install the toolchain with Xcode, or with the Xcode Command Line Tools:
 
 ```bash
 xcode-select --install
@@ -43,7 +44,7 @@ The script does these steps:
 3. Signs the app. This step stops macOS from asking for microphone access again after each rebuild.
 4. Adds a `launchd` LaunchAgent. The agent starts the app at login and keeps it running.
 
-The first recording triggers a request for microphone access.
+The first recording from an input device triggers a request for microphone access. The first recording from System Output triggers a separate request for system audio access.
 
 ## Uninstall
 
@@ -57,6 +58,10 @@ The first recording triggers a request for microphone access.
 |---|---|
 | Click | Start or stop a recording |
 | Option-click or right-click | Open the menu |
+
+**Record system output:** open the menu and choose a device under **System Output**. Click the icon to record, and click it again to stop. The selection stays until you choose an input device again. The recording is always stereo. If the output device has more than two channels, the app mixes them down to stereo. The Quality menu sets the sample rate of the file, and the app resamples when it differs from the device.
+
+If a System Output recording is silent, open System Settings > Privacy & Security > Screen & System Audio Recording. Enable micro-recorder in the System Audio Recording Only list, then restart the app.
 
 The app saves recordings to `~/Documents/Recordings` by default. To change this folder, open the menu and click **Recordings Folder…**.
 
