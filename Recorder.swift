@@ -311,7 +311,7 @@ final class AudioRecorder: NSObject, AVCaptureFileOutputRecordingDelegate {
             deviceTypes: [.microphone, .external],
             mediaType: .audio,
             position: .unspecified
-        ).devices
+        ).devices.filter { $0.localizedName != SystemAudioRecorder.aggregateName }
     }
 
     // Native sample rate and channel count as reported by the device itself,
@@ -484,7 +484,8 @@ enum OutputDevices {
         return ids.compactMap { id in
             guard outputChannelCount(id) > 0,
                   let uid = string(id, kAudioDevicePropertyDeviceUID),
-                  let name = string(id, kAudioObjectPropertyName) else { return nil }
+                  let name = string(id, kAudioObjectPropertyName),
+                  name != SystemAudioRecorder.aggregateName else { return nil }
             return OutputDevice(uid: uid, name: name, sampleRate: sampleRate(id))
         }
     }
@@ -515,6 +516,9 @@ enum OutputDevices {
 // driver. It does not mute the device: you keep hearing what you record.
 // Requires macOS 14.2+ and the "System Audio Recording" permission.
 final class SystemAudioRecorder {
+    // Name of the private aggregate device we create while recording. It's visible
+    // inside our own process, so the device menus filter it out by this name.
+    static let aggregateName = "micro-recorder tap"
     private(set) var isRecording = false
     var onStop: ((URL?, String?, Bool) -> Void)?
 
@@ -557,13 +561,13 @@ final class SystemAudioRecorder {
         var asbd = AudioStreamBasicDescription()
         var asbdSize = UInt32(MemoryLayout<AudioStreamBasicDescription>.size)
         status = AudioObjectGetPropertyData(tapID, &formatAddr, 0, nil, &asbdSize, &asbd)
-        guard status == noErr, let tapFormat = AVAudioFormat(streamDescription: &asbd) else {
+        guard status == noErr, let reportedFormat = AVAudioFormat(streamDescription: &asbd) else {
             teardown()
             return "Couldn't read the tap's audio format (error \(status))."
         }
 
         let description: [String: Any] = [
-            kAudioAggregateDeviceNameKey: "micro-recorder tap",
+            kAudioAggregateDeviceNameKey: Self.aggregateName,
             kAudioAggregateDeviceUIDKey: UUID().uuidString,
             kAudioAggregateDeviceMainSubDeviceKey: device.uid,
             kAudioAggregateDeviceIsPrivateKey: true,
@@ -579,6 +583,21 @@ final class SystemAudioRecorder {
         guard status == noErr else {
             teardown()
             return "Couldn't create the capture device (error \(status))."
+        }
+
+        // The tap's reported format can disagree with the rate the aggregate device
+        // actually delivers (e.g. tap says 48 kHz while the output device runs at
+        // 44.1 kHz). Trust the aggregate's clock, or the audio plays back too fast/high.
+        var tapFormat = reportedFormat
+        var rateAddr = AudioObjectPropertyAddress(mSelector: kAudioDevicePropertyNominalSampleRate,
+                                                  mScope: kAudioObjectPropertyScopeGlobal,
+                                                  mElement: kAudioObjectPropertyElementMain)
+        var deviceRate = Float64(0)
+        var rateSize = UInt32(MemoryLayout<Float64>.size)
+        if AudioObjectGetPropertyData(aggregateID, &rateAddr, 0, nil, &rateSize, &deviceRate) == noErr,
+           deviceRate > 0, abs(deviceRate - tapFormat.sampleRate) > 1 {
+            asbd.mSampleRate = deviceRate
+            if let corrected = AVAudioFormat(streamDescription: &asbd) { tapFormat = corrected }
         }
 
         let url = AudioRecorder.newRecordingURL()
